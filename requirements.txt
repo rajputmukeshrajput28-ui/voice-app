@@ -1,4 +1,557 @@
-fastapi
-uvicorn
-python-multipart
-edge-tts
+# ==================== V4 ZERO-COST AUDIO MASTER (VOICE/TTS QUALITY UPDATE, APPEND-ONLY) ====================
+import asyncio as _asyncio_v4
+import io as _io_v4
+import math as _math_v4
+import os as _os_v4
+import re as _re_v4
+import shutil as _shutil_v4
+import subprocess as _sp_v4
+import tempfile as _tmp_v4
+import unicodedata as _unicodedata_v4
+import wave as _wave_v4
+from typing import Dict as _Dict_v4, List as _List_v4, Optional as _Optional_v4, Set as _Set_v4, Tuple as _Tuple_v4
+
+import edge_tts as _edge_tts_v4
+from fastapi import HTTPException as _HTTPException_v4
+from fastapi.responses import HTMLResponse as _HTMLResponse_v4, StreamingResponse as _StreamingResponse_v4
+from pydantic import BaseModel as _BaseModel_v4, Field as _Field_v4
+
+try:
+    from pydantic import field_validator as _field_validator_v4
+    _PYDANTIC_V2_V4 = True
+except ImportError:
+    from pydantic import validator as _validator_v4
+    _PYDANTIC_V2_V4 = False
+
+_V4_ALLOWED_PRESETS: _Set_v4[str] = {"clean_natural", "sample_deep", "horror_echo", "whisper_dark"}
+_V4_ALLOWED_VOICES: _Set_v4[str] = {"hi-IN-MadhurNeural", "hi-IN-SwaraNeural"}
+_V4_ALLOWED_CHARACTERS: _Set_v4[str] = {"आदमी", "बच्चा", "महिला", "बूढ़ी औरत", "अधेड़ आदमी", "लड़की"}
+_V4_MAX_TOTAL_CHARS: int = 20000
+_V4_MAX_WAV_BYTES: int = 35 * 1024 * 1024
+_V4_MAX_FFMPEG_STDERR_BYTES: int = 64 * 1024
+_V4_MAX_PCM_CHUNK_BYTES: int = 12 * 1024 * 1024
+
+_V4_TTS_SEMAPHORE = _asyncio_v4.Semaphore(3)
+_V4_FFMPEG_SEMAPHORE = _asyncio_v4.Semaphore(2)
+
+
+def _v4_lines_field(**kwargs):
+    min_n = kwargs.pop("min_n", 1)
+    max_n = kwargs.pop("max_n", 100)
+    if _PYDANTIC_V2_V4:
+        return _Field_v4(..., min_length=min_n, max_length=max_n, **kwargs)
+    return _Field_v4(..., min_items=min_n, max_items=max_n, **kwargs)
+
+
+def _v4_validate_voice_override_val(v: _Optional_v4[str]) -> _Optional_v4[str]:
+    if v is None:
+        return None
+    cleaned = v.strip()
+    if not cleaned:
+        return None
+    if cleaned not in _V4_ALLOWED_VOICES:
+        raise ValueError(f"अमान्य voice_override: {cleaned}")
+    return cleaned
+
+
+def _v4_validate_preset_val(v: str) -> str:
+    cleaned = (v or "").strip().lower()
+    if cleaned not in _V4_ALLOWED_PRESETS:
+        raise ValueError(f"अमान्य preset: {v}")
+    return cleaned
+
+
+def _v4_validate_character_val(v: str) -> str:
+    cleaned = (v or "").strip()
+    if cleaned not in _V4_ALLOWED_CHARACTERS:
+        raise ValueError(f"अमान्य character: {v}")
+    return cleaned
+
+
+def _v4_validate_gap_val(v: float) -> float:
+    val = float(v)
+    if not _math_v4.isfinite(val):
+        raise ValueError("gap_sec finite होना चाहिए (NaN/Infinity मान्य नहीं)।")
+    if val < 0.05 or val > 2.0:
+        raise ValueError("gap_sec 0.05 से 2.0 के बीच होना चाहिए।")
+    return val
+
+
+class _V4Line(_BaseModel_v4):
+    character: str = _Field_v4(..., min_length=1, max_length=40)
+    text: str = _Field_v4(..., min_length=1, max_length=4000)
+    voice_override: _Optional_v4[str] = None
+
+    if _PYDANTIC_V2_V4:
+        @_field_validator_v4("character")
+        @classmethod
+        def _chk_char(cls, v: str) -> str:
+            return _v4_validate_character_val(v)
+
+        @_field_validator_v4("text")
+        @classmethod
+        def _chk_text(cls, v: str) -> str:
+            if not v.strip():
+                raise ValueError("केवल spaces वाला dialogue मान्य नहीं है।")
+            return v
+
+        @_field_validator_v4("voice_override")
+        @classmethod
+        def _chk_voice(cls, v: _Optional_v4[str]) -> _Optional_v4[str]:
+            return _v4_validate_voice_override_val(v)
+    else:
+        @_validator_v4("character")
+        def _chk_char(cls, v: str) -> str:
+            return _v4_validate_character_val(v)
+
+        @_validator_v4("text")
+        def _chk_text(cls, v: str) -> str:
+            if not v.strip():
+                raise ValueError("केवल spaces वाला dialogue मान्य नहीं है।")
+            return v
+
+        @_validator_v4("voice_override")
+        def _chk_voice(cls, v: _Optional_v4[str]) -> _Optional_v4[str]:
+            return _v4_validate_voice_override_val(v)
+
+
+class _V4Req(_BaseModel_v4):
+    lines: _List_v4[_V4Line] = _v4_lines_field(min_n=1, max_n=100)
+    gap_sec: float = _Field_v4(default=0.30)
+    preset: str = _Field_v4(default="sample_deep")
+
+    if _PYDANTIC_V2_V4:
+        @_field_validator_v4("gap_sec")
+        @classmethod
+        def _chk_gap(cls, v: float) -> float:
+            return _v4_validate_gap_val(v)
+
+        @_field_validator_v4("preset")
+        @classmethod
+        def _chk_preset(cls, v: str) -> str:
+            return _v4_validate_preset_val(v)
+
+        @_field_validator_v4("lines")
+        @classmethod
+        def _chk_lines_total(cls, v: _List_v4[_V4Line]) -> _List_v4[_V4Line]:
+            total = sum(len(x.text.strip()) for x in v)
+            if total == 0:
+                raise ValueError("खाली dialogue मान्य नहीं है।")
+            if total > _V4_MAX_TOTAL_CHARS:
+                raise ValueError(f"कुल text लंबाई सीमा ({_V4_MAX_TOTAL_CHARS}) से अधिक है।")
+            return v
+    else:
+        @_validator_v4("gap_sec")
+        def _chk_gap(cls, v: float) -> float:
+            return _v4_validate_gap_val(v)
+
+        @_validator_v4("preset")
+        def _chk_preset(cls, v: str) -> str:
+            return _v4_validate_preset_val(v)
+
+        @_validator_v4("lines")
+        def _chk_lines_total(cls, v: _List_v4[_V4Line]) -> _List_v4[_V4Line]:
+            total = sum(len(x.text.strip()) for x in v)
+            if total == 0:
+                raise ValueError("खाली dialogue मान्य नहीं है।")
+            if total > _V4_MAX_TOTAL_CHARS:
+                raise ValueError(f"कुल text लंबाई सीमा ({_V4_MAX_TOTAL_CHARS}) से अधिक है।")
+            return v
+
+
+def _v4_normalize_hindi(text: str) -> str:
+    t = _unicodedata_v4.normalize("NFC", text)
+    t = t.replace("\r", " ").replace("\n", " ")
+    t = _re_v4.sub(r"\s+", " ", t).strip()
+    t = _re_v4.sub(r"!{2,}", "!", t)
+    t = _re_v4.sub(r"\?{2,}", "?", t)
+    t = _re_v4.sub(r"\.{4,}", "...", t)
+    t = _re_v4.sub(r"।{2,}", "।", t)
+    t = _re_v4.sub(r"…{2,}", "…", t)
+    t = _re_v4.sub(r"\s+([।?!,…])", r"\1", t)
+    return t
+
+
+def _v4_split_graphemes_hindi(word: str) -> _List_v4[str]:
+    if not word:
+        return []
+    clusters: _List_v4[str] = []
+    i = 0
+    n = len(word)
+    while i < n:
+        cluster = word[i]
+        i += 1
+        while i < n:
+            ch = word[i]
+            cp = ord(ch)
+            cat = _unicodedata_v4.category(ch)
+            is_mark = cat in ("Mn", "Mc", "Me")
+            is_zwj = cp in (0x200C, 0x200D)
+            is_virama_prev = cluster.endswith("\u094D") or cluster.endswith("\u200D")
+            if is_mark or is_zwj or is_virama_prev:
+                cluster += ch
+                i += 1
+            else:
+                break
+        clusters.append(cluster)
+    return clusters
+
+
+def _v4_split_word_safe(text: str, max_len: int = 520) -> _List_v4[str]:
+    if len(text) <= max_len:
+        return [text]
+    out: _List_v4[str] = []
+    words = text.split(" ")
+    buf = ""
+    for w in words:
+        if not w:
+            continue
+        if len(w) > max_len:
+            if buf:
+                out.append(buf)
+                buf = ""
+            clusters = _v4_split_graphemes_hindi(w)
+            gbuf = ""
+            for g in clusters:
+                if not gbuf:
+                    gbuf = g
+                elif len(gbuf) + len(g) <= max_len:
+                    gbuf += g
+                else:
+                    out.append(gbuf)
+                    gbuf = g
+            if gbuf:
+                out.append(gbuf)
+            continue
+        if not buf:
+            buf = w
+        elif len(buf) + 1 + len(w) <= max_len:
+            buf = f"{buf} {w}"
+        else:
+            out.append(buf)
+            buf = w
+    if buf:
+        out.append(buf)
+    return out
+
+
+def _v4_split_clauses(text: str) -> _List_v4[str]:
+    t = _v4_normalize_hindi(text)
+    if not t:
+        return []
+    parts = _re_v4.split(r"(?<=[।.?!…])\s+", t)
+    segments: _List_v4[str] = []
+    current = ""
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        if not current:
+            current = p
+        elif len(current) + 1 + len(p) <= 460:
+            current = f"{current} {p}"
+        else:
+            segments.append(current)
+            current = p
+    if current:
+        segments.append(current)
+
+    final_segments: _List_v4[str] = []
+    for seg in segments:
+        final_segments.extend(_v4_split_word_safe(seg, 520))
+    return final_segments or [t]
+
+
+def _v4_detect_mood(text: str) -> str:
+    t = text.lower()
+    if _re_v4.search(r"\b(whisper|कानाफूसी)\b|फुसफुसा|धीरे बोलो|चुप रहो", t):
+        return "whisper"
+    if _re_v4.search(r"रोते|आँसू|सिसक|हिचकी|बिलख|रोने लगा|रोने लगी", t):
+        return "crying"
+    if _re_v4.search(r"गुस्सा|बकवास|खबरदार|औकात|गुस्से|क्रोध|नफरत", t):
+        return "anger"
+    if _re_v4.search(r"घबरा|बेचैन|काँप|हड़बड़ा|साँस फूल|पसीना", t):
+        return "panic"
+    if _re_v4.search(r"डरावना|खौफ़|भूत|साया|पीछे कौन|अंधेरा", t):
+        return "fear"
+    if _re_v4.search(r"उदास|अकेला|खोया|दुःख|मायूस|अकेला मत छोड़ो", t):
+        return "sadness"
+    return "neutral"
+
+
+def _v4_voice_and_prosody(character: str, segment: str, preset: str) -> _Tuple_v4[str, str, str, str]:
+    ch = _v4_validate_character_val(character)
+    p = _v4_validate_preset_val(preset)
+    mood = _v4_detect_mood(segment)
+
+    char_map: _Dict_v4[str, _Tuple_v4[str, str, str]] = {
+        "बच्चा": ("hi-IN-SwaraNeural", "-1%", "+3Hz"),
+        "महिला": ("hi-IN-SwaraNeural", "+0%", "+1Hz"),
+        "बूढ़ी औरत": ("hi-IN-SwaraNeural", "-9%", "-5Hz"),
+        "लड़की": ("hi-IN-SwaraNeural", "+0%", "+2Hz"),
+        "अधेड़ आदमी": ("hi-IN-MadhurNeural", "-7%", "-7Hz"),
+        "आदमी": ("hi-IN-MadhurNeural", "-5%", "-5Hz"),
+    }
+    voice, base_rate, base_pitch = char_map[ch]
+
+    end_pitch_boost = 0
+    end_rate_shift = 0
+    s = segment.rstrip()
+    if s.endswith("?"):
+        end_pitch_boost = 2
+    elif s.endswith("!"):
+        end_pitch_boost = 2
+        end_rate_shift = 1
+    elif s.endswith(("...", "…")):
+        end_rate_shift = -2
+
+    rate_num = int(base_rate.replace("%", "")) + end_rate_shift
+    pitch_num = int(base_pitch.replace("Hz", "")) + end_pitch_boost
+
+    if p == "clean_natural":
+        if mood == "anger":
+            return voice, f"{rate_num + 5:+d}%", f"{pitch_num + 1:+d}Hz", "+3%"
+        if mood == "panic":
+            return voice, f"{rate_num + 6:+d}%", f"{pitch_num + 3:+d}Hz", "+2%"
+        if mood == "sadness":
+            return voice, f"{rate_num - 3:+d}%", f"{pitch_num - 2:+d}Hz", "-1%"
+        return voice, f"{rate_num + 1:+d}%", f"{pitch_num + 1:+d}Hz", "+0%"
+    if mood == "whisper":
+        return voice, f"{rate_num - 6:+d}%", f"{pitch_num - 4:+d}Hz", "-4%"
+    if mood == "crying":
+        return voice, f"{rate_num - 3:+d}%", f"{pitch_num - 1:+d}Hz", "-1%"
+    if mood == "anger":
+        return voice, f"{rate_num + 6:+d}%", f"{pitch_num + 2:+d}Hz", "+4%"
+    if mood == "panic":
+        return voice, f"{rate_num + 7:+d}%", f"{pitch_num + 4:+d}Hz", "+3%"
+    if mood == "fear":
+        return voice, f"{rate_num - 2:+d}%", f"{pitch_num - 2:+d}Hz", "+1%"
+    if mood == "sadness":
+        return voice, f"{rate_num - 4:+d}%", f"{pitch_num - 3:+d}Hz", "-1%"
+    if p == "whisper_dark":
+        return voice, f"{rate_num - 5:+d}%", f"{pitch_num - 3:+d}Hz", "-2%"
+    return voice, f"{rate_num:+d}%", f"{pitch_num:+d}Hz", "+0%"
+
+
+def _v4_compute_timeout(text: str) -> float:
+    return min(90.0, max(25.0, 20.0 + len(text) * 0.08))
+
+
+async def _v4_synth_clause(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+    volume: str,
+    max_attempts: int = 3,
+    timeout_sec: _Optional_v4[float] = None,
+) -> bytes:
+    attempts = max(1, min(3, int(max_attempts)))
+    effective_timeout = timeout_sec if timeout_sec is not None else _v4_compute_timeout(text)
+    last_err: _Optional_v4[Exception] = None
+    async with _V4_TTS_SEMAPHORE:
+        for attempt in range(1, attempts + 1):
+            tmp_path: _Optional_v4[str] = None
+            try:
+                with _tmp_v4.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+                    tmp_path = tf.name
+
+                async def _run_save() -> None:
+                    comm = _edge_tts_v4.Communicate(
+                        text=text,
+                        voice=voice,
+                        rate=rate,
+                        pitch=pitch,
+                        volume=volume,
+                    )
+                    await comm.save(tmp_path)
+
+                await _asyncio_v4.wait_for(_run_save(), timeout=effective_timeout)
+                with open(tmp_path, "rb") as f:
+                    data = f.read()
+                if data and len(data) > 200:
+                    return data
+                raise RuntimeError("empty mp3 output")
+            except Exception as e:
+                last_err = e
+                if attempt < attempts:
+                    await _asyncio_v4.sleep(min(4.0, 1.0 * attempt))
+            finally:
+                if tmp_path and _os_v4.path.exists(tmp_path):
+                    try:
+                        _os_v4.remove(tmp_path)
+                    except OSError:
+                        pass
+    raise _HTTPException_v4(status_code=503, detail=f"edge-tts अस्थायी रूप से विफल: {last_err}")
+
+
+def _v4_build_filter(preset: str) -> str:
+    p = _v4_validate_preset_val(preset)
+    if p == "clean_natural":
+        return (
+            "highpass=f=75,lowpass=f=9000,"
+            "equalizer=f=160:t=q:w=1.2:g=0.8,"
+            "alimiter=limit=0.96"
+        )
+    if p == "horror_echo":
+        return (
+            "highpass=f=75,lowpass=f=7200,"
+            "equalizer=f=145:t=q:w=1.1:g=1.6,"
+            "acompressor=threshold=-22dB:ratio=2.0:attack=15:release=180,"
+            "aecho=0.8:0.7:55:0.10,alimiter=limit=0.93"
+        )
+    if p == "whisper_dark":
+        return (
+            "highpass=f=75,lowpass=f=6800,"
+            "equalizer=f=140:t=q:w=1.1:g=1.5,"
+            "alimiter=limit=0.94"
+        )
+    return (
+        "highpass=f=75,lowpass=f=8200,"
+        "equalizer=f=150:t=q:w=1.1:g=1.2,"
+        "alimiter=limit=0.95"
+    )
+
+
+def _v4_pause_seconds(segment: str, base_gap: float) -> float:
+    gap = _v4_validate_gap_val(base_gap)
+    s = segment.rstrip()
+    if s.endswith(("...", "…")):
+        return min(1.5, gap + 0.35)
+    if s.endswith(("?", "!")):
+        return min(1.2, gap + 0.18)
+    if s.endswith(("।", ".")):
+        return min(1.0, gap + 0.05)
+    return max(0.05, gap * 0.7)
+
+
+def _v4_ffmpeg_to_pcm_sync(
+    mp3_bytes: bytes,
+    filters: str,
+    sr: int = 24000,
+    max_output_bytes: int = _V4_MAX_PCM_CHUNK_BYTES,
+) -> bytes:
+    proc = _sp_v4.Popen(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-af",
+            filters,
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sr),
+            "pipe:1",
+        ],
+        stdin=_sp_v4.PIPE,
+        stdout=_sp_v4.PIPE,
+        stderr=_sp_v4.PIPE,
+    )
+    try:
+        stdout_data, stderr_data = proc.communicate(input=mp3_bytes, timeout=45)
+    except _sp_v4.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError("FFmpeg conversion समय-सीमा (45s) पार कर गया।")
+
+    safe_stderr = (stderr_data or b"")[:_V4_MAX_FFMPEG_STDERR_BYTES]
+    if proc.returncode != 0 or not stdout_data:
+        err_msg = safe_stderr.decode("utf-8", errors="ignore")[-300:]
+        raise RuntimeError(f"FFmpeg conversion विफल: {err_msg}")
+    if len(stdout_data) > max_output_bytes:
+        raise RuntimeError("FFmpeg PCM आउटपुट सुरक्षित सीमा से अधिक हो गया।")
+    return stdout_data
+
+
+async def _v4_master_wav(clause_items: _List_v4[_Tuple_v4[bytes, float]], preset: str, sr: int = 24000) -> bytes:
+    if _shutil_v4.which("ffmpeg") is None:
+        raise _HTTPException_v4(status_code=500, detail="FFmpeg उपलब्ध नहीं है; WAV कन्वर्ज़न रोका गया।")
+    filters = _v4_build_filter(preset)
+    out = _io_v4.BytesIO()
+    total_pcm_bytes = 0
+    with _wave_v4.open(out, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        for i, (mp3_bytes, pause_sec) in enumerate(clause_items):
+            remaining_bytes = _V4_MAX_WAV_BYTES - 44 - total_pcm_bytes
+            if remaining_bytes <= 0:
+                raise _HTTPException_v4(status_code=413, detail="WAV आकार अधिकतम सीमा (35 MB) से अधिक हो गया।")
+            chunk_limit = min(_V4_MAX_PCM_CHUNK_BYTES, remaining_bytes)
+            async with _V4_FFMPEG_SEMAPHORE:
+                try:
+                    pcm = await _asyncio_v4.to_thread(
+                        _v4_ffmpeg_to_pcm_sync, mp3_bytes, filters, sr, chunk_limit
+                    )
+                except Exception as e:
+                    msg = str(e)
+                    code = 413 if "सीमा" in msg else 500
+                    raise _HTTPException_v4(status_code=code, detail=msg)
+            total_pcm_bytes += len(pcm)
+            if total_pcm_bytes + 44 > _V4_MAX_WAV_BYTES:
+                raise _HTTPException_v4(status_code=413, detail="WAV आकार अधिकतम सीमा (35 MB) से अधिक हो गया।")
+            wf.writeframes(pcm)
+            if i < len(clause_items) - 1:
+                gap_len = int(sr * pause_sec) * 2
+                if total_pcm_bytes + gap_len + 44 > _V4_MAX_WAV_BYTES:
+                    raise _HTTPException_v4(status_code=413, detail="WAV आकार अधिकतम सीमा (35 MB) से अधिक हो गया।")
+                wf.writeframes(b"\x00" * gap_len)
+                total_pcm_bytes += gap_len
+    out.seek(0)
+    return out.read()
+
+
+@app.post("/api/v4/tts")
+async def v4_tts(req: _V4Req):
+    items: _List_v4[_Tuple_v4[bytes, float]] = []
+    for line in req.lines:
+        segments = _v4_split_clauses(line.text)
+        for seg in segments:
+            voice, rate, pitch, vol = _v4_voice_and_prosody(line.character, seg, req.preset)
+            if line.voice_override:
+                voice = line.voice_override
+            mp3 = await _v4_synth_clause(seg, voice, rate, pitch, vol)
+            pause_sec = _v4_pause_seconds(seg, req.gap_sec)
+            items.append((mp3, pause_sec))
+
+    if not items:
+        raise _HTTPException_v4(status_code=400, detail="सभी लाइनें खाली थीं।")
+
+    wav = await _v4_master_wav(items, preset=req.preset)
+    return _StreamingResponse_v4(
+        _io_v4.BytesIO(wav),
+        media_type="audio/wav",
+        headers={"Content-Disposition": 'attachment; filename="horror_v4_zero_cost.wav"'},
+    )
+
+
+@app.get("/studio-v4", response_class=_HTMLResponse_v4)
+async def studio_v4_page():
+    return """
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>हॉरर वॉइस स्टूडियो V4 (₹0)</title>
+  <style>
+    body { font-family: sans-serif; background: #070b14; color: #f3f4f6; margin: 0; padding: 12px; }
+    .wrap { max-width: 740px; margin: auto; }
+    .card { background: #121a2d; border: 1px solid #263659; border-radius: 10px; padding: 10px; margin-bottom: 10px; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    select, textarea, input, button { width: 100%; box-sizing: border-box; border-radius: 8px; border: none; font-size: 14px; }
+    select, input { padding: 9px; background: #1f2d4c; color: #fff; }
+    textarea { padding: 10px; min-height: 66px; background: #0b101c; color: #fff; }
+    .btn { padding: 11px; font-weight: bold; color: #fff; cursor: pointer; margin-top: 6px; }
+    .blue { background: #2563eb; }
+    .green { background: #15803d; }
+    .small { width: auto; padding: 7px 11px; font-size: 12px; background: #7f1d1d; }
+    #status { margin-top: 8px; color: #facc15; text-align: center; }
+    audio { width: 100%; margin-top: 8px; }
+    
