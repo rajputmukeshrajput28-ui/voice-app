@@ -60,3 +60,78 @@ async def tts(script: str = Form(...), voice: str = Form(...), speed: int = Form
             if chunk["type"] == "audio":
                 audio.extend(chunk["data"])
     return Response(bytes(audio), media_type="audio/mpeg")
+    # ===== अपडेट: इसके ऊपर का कोड वैसा ही रहने दें =====
+import edge_tts
+from fastapi import Body
+from fastapi.responses import HTMLResponse, Response
+
+app.router.routes = [r for r in app.router.routes if getattr(r, "path", "") not in ("/", "/tts")]
+M, F = "hi-IN-MadhurNeural", "hi-IN-SwaraNeural"
+# किरदार: (आवाज़, सुर, गति)
+CAST = {"आदमी": (M, 0, 0), "भारी आदमी": (M, -18, -5),
+        "कथावाचक": ("en-US-BrianMultilingualNeural", -4, -5), "बच्चा": (F, 25, 5),
+        "लड़की 22 साल": (F, 6, 3), "औरत": (F, 0, 0),
+        "औरत 50 साल": (F, -8, -10), "भारी औरत": (F, -15, -5)}
+# इफ़ेक्ट: (सुर, गति, आवाज़ का ज़ोर, हकलाना)
+FX = {"सामान्य": (0, 0, 0, False), "ठंड से काँपते हुए": (6, -18, -10, True),
+      "डरा हुआ": (10, 8, -10, True), "फुसफुसाहट": (-4, -12, -45, False),
+      "गुस्सा": (8, 12, 30, False), "दुखी": (-8, -18, -15, False)}
+
+PAGE2 = """<!doctype html><html lang="hi"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>मेरा वॉइस ओवर</title>
+<style>:root{color-scheme:light dark}body{font:18px system-ui;max-width:600px;margin:auto;padding:16px}
+textarea,select,button,audio{width:100%;box-sizing:border-box;font:inherit;margin:4px 0;padding:10px}
+textarea{height:90px}.b{border:1px solid #888;border-radius:10px;padding:8px;margin:10px 0}
+button{background:#b0124f;color:#fff;border:0;border-radius:8px}</style>
+<h2>मेरा वॉइस ओवर</h2>
+<div id="list"></div>
+<button id="add">+ लाइन जोड़ें</button>
+<button id="go">पूरी आवाज़ बनाओ</button>
+<p id="m"></p><audio id="a" controls></audio><a id="d" download="voiceover.mp3" hidden>⬇ डाउनलोड MP3</a>
+<script>
+const data=DATA;
+const rows=()=>[...list.children].map(b=>({who:b.querySelector('.w').value,fx:b.querySelector('.f').value,text:b.querySelector('textarea').value}));
+const save=()=>{try{localStorage.setItem('rows2',JSON.stringify(rows()))}catch(e){}};
+function row(r={}){
+const b=document.createElement('div');b.className='b';
+b.innerHTML='<select class="w"></select><select class="f"></select><textarea placeholder="डायलॉग"></textarea><button>हटाओ</button>';
+const w=b.querySelector('.w'),f=b.querySelector('.f');
+data.who.forEach(n=>w.add(new Option(n)));data.fx.forEach(n=>f.add(new Option(n)));
+w.value=r.who||data.who[0];f.value=r.fx||data.fx[0];b.querySelector('textarea').value=r.text||'';
+b.querySelector('button').onclick=()=>{b.remove();save()};
+b.oninput=save;b.onchange=save;list.append(b)}
+let old=[];try{old=JSON.parse(localStorage.getItem('rows2'))||[]}catch(e){}
+old.length?old.forEach(row):row();
+add.onclick=()=>{row();save()};
+go.onclick=async()=>{m.textContent='बन रहा है…';d.hidden=true;go.disabled=true;
+try{const r=await fetch('/tts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rows:rows()})});
+if(!r.ok)throw 0;const u=URL.createObjectURL(await r.blob());a.src=d.href=u;d.hidden=false;m.textContent='तैयार है।'}
+catch(x){m.textContent='नहीं बना। डायलॉग और इंटरनेट जाँचें।'}
+go.disabled=false};
+</script></html>"""
+
+@app.get("/", response_class=HTMLResponse)
+def home2():
+    return PAGE2.replace("DATA", str({"who": list(CAST), "fx": list(FX)}))
+
+@app.post("/tts")
+async def tts2(rows: list[dict] = Body(..., embed=True)):
+    audio = bytearray()
+    for row in rows:
+        text = row.get("text", "").strip()
+        if not text:
+            continue
+        voice, pitch, rate = CAST.get(row.get("who"), CAST["आदमी"])
+        p, r, vol, shiver = FX.get(row.get("fx"), FX["सामान्य"])
+        if shiver:  # हर दूसरे शब्द पर पहला अक्षर अटकता है
+            text = " ".join(f"{w[0]}... {w}" if i % 2 == 0 and w[0].isalpha() else w
+                            for i, w in enumerate(text.split()))
+        speak = edge_tts.Communicate(text, voice, pitch=f"{pitch + p:+d}Hz",
+                                     rate=f"{rate + r:+d}%", volume=f"{vol:+d}%")
+        async for chunk in speak.stream():
+            if chunk["type"] == "audio":
+                audio.extend(chunk["data"])
+    if not audio:
+        return Response(status_code=400)
+    return Response(bytes(audio), media_type="audio/mpeg")
