@@ -555,3 +555,8 @@ async def studio_v4_page():
     #status { margin-top: 8px; color: #facc15; text-align: center; }
     audio { width: 100%; margin-top: 8px; }
     
+fastapi
+uvicorn
+python-multipart
+edge-tts
+google-genai>=2.25.0
